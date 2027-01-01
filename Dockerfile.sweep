@@ -118,11 +118,17 @@ FROM google/cloud-sdk:slim AS runtime
 RUN set -eux; \
     apt-get update; \
     # `psql` finds the run id the sweep just finished; `zstd` compresses the
-    # archive. Python and the gcloud CLI come with the base image. `git` is NOT
+    # archive; `python3` builds it. The base image used to bring Python and by
+    # January 2027 no longer did, so nothing here relies on it. `git` is NOT
     # here: the job publishes the index to the bucket and the commit is a human
     # step taken when the week's report is written — see `weekly-sweep.sh`.
-    apt-get install -y --no-install-recommends postgresql-client zstd; \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends postgresql-client python3 zstd; \
+    rm -rf /var/lib/apt/lists/*; \
+    # Every tool the publish step calls. Missing here fails the build; missing
+    # later fails after a census that took days.
+    for tool in bash gcloud psql python3 shasum zstd; do \
+        command -v "$tool" || { echo "FATAL: $tool is not in the image"; exit 1; }; \
+    done
 
 COPY --from=build /src/target/release/sweeper /usr/local/bin/sweeper
 COPY --from=build /src/target/release/liveness /usr/local/bin/liveness
