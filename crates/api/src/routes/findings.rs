@@ -92,7 +92,7 @@ fn finding(
         key,
         numerator,
         denominator,
-        percent: (denominator > 0).then(|| (numerator as f64) * 100.0 / (denominator as f64)),
+        percent: (denominator > 0).then_some((numerator as f64) * 100.0 / (denominator as f64)),
         denominator_label,
     }
 }

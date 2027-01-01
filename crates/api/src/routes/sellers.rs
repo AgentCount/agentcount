@@ -310,7 +310,7 @@ fn assemble_rungs(attempted: Option<&[i16]>, counted: &[(i16, String, i64)]) -> 
                 counts,
                 judged,
                 passed,
-                percent: (judged > 0).then(|| (passed as f64) * 100.0 / (judged as f64)),
+                percent: (judged > 0).then_some((passed as f64) * 100.0 / (judged as f64)),
             }
         })
         .collect()
