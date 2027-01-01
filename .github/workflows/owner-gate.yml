@@ -30,7 +30,7 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha }}
       ACTION: ${{ github.event.action }}
       PROTECTED: >-
-        crates/checks/ crates/sellers/ crates/payments/ migrations/ spec/ .github/ METHODOLOGY.md CHANGELOG-METHODOLOGY.md LICENSE GOVERNANCE.md TRADEMARK.md SECURITY.md
+        crates/checks/ crates/sellers/ crates/payments/ migrations/ spec/ .github/ scripts/release.sh scripts/verify-image.sh Dockerfile Dockerfile.sweep METHODOLOGY.md CHANGELOG-METHODOLOGY.md LICENSE GOVERNANCE.md TRADEMARK.md SECURITY.md
     steps:
       - name: decide
         run: |
