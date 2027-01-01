@@ -1,5 +1,27 @@
 [
   {
+    "run_id": "be51c990-a9e4-4f96-b093-3cd5b0924d25",
+    "chain": "polygon",
+    "pinned_block": 100075656,
+    "started_at": "2027-01-01T15:57:06.908402+00:00",
+    "finished_at": "2027-01-01T16:22:37.378292+00:00",
+    "schema_version": 8,
+    "checker_version": "0.7.0",
+    "checker_commit": "e968c20a9d125f9044a269d6d57af3b0bb4bd632",
+    "exporter_version": "0.2.0",
+    "exporter_commit": "e968c20a9d125f9044a269d6d57af3b0bb4bd632",
+    "rebuilt_at": "2027-01-01T16:25:05.225582668+00:00",
+    "spec_commit": "68fc6765761a10fb26f0692df21c8a6f9d12b1be",
+    "rerun_command": "cargo run -p sweeper -- polygon   # at block 100075656",
+    "agent_count": 764,
+    "swept": 764,
+    "unreadable": null,
+    "unwritable": null,
+    "archive": "be51c990-a9e4-4f96-b093-3cd5b0924d25.tar.zst",
+    "archive_bytes": 176487,
+    "archive_sha256": "56de4e3c7b1a7cac7a90c977c603cf38b61a19df979da66bf7e7107fd16c4a2c"
+  },
+  {
     "run_id": "5e3cd5b9-23d4-4074-be2d-daa5d99e8ba1",
     "chain": "billions",
     "pinned_block": 8781195,
