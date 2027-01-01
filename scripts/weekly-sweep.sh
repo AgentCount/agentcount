@@ -163,14 +163,11 @@ fi
 #
 # An even split turned out to be too little for the big one: on 2027-01-01
 # mainnet needed 12.2 hours and got half the day, while billions behind it
-# needs under one. So a chain is also weighed by how many agents its last
-# finished run held, and gets whichever is larger: the even share or the
-# share by size. Size is a poor guide to duration for small chains (Arbitrum,
-# 1,499 agents, once took 16 hours), so time is first set aside for every
-# chain still waiting: the even share, at most CHAIN_RESERVE_SECS. With six or
-# more chains that reserve IS the even share and nothing changes. If any
-# waiting chain has no finished run, its size is unknown and the split stays
-# even.
+# needs under one. So in a job of exactly two chains, the first is weighed by
+# how many agents each one's last finished run held, and gets whichever is
+# larger: half, or its share by size — always leaving the second
+# CHAIN_RESERVE_SECS. Other jobs keep the even split: among small chains size
+# is a poor guide to duration (Arbitrum, 1,499 agents, once took 16 hours).
 JOB_START=$(date +%s)
 # Slightly under the Cloud Run task timeout: the last chain's publish, the
 # index upload and the heartbeat all happen after the final sweep returns, and
@@ -201,19 +198,20 @@ last_size() {
              ORDER BY finished_at DESC LIMIT 1)" 2>/dev/null | tr -d '[:space:]'
 }
 
-# $1 seconds left, then the chains still waiting, the one about to run first.
-share_for() {
-    local remaining=$1; shift
-    local even=$(( remaining / $# )) total=0 mine="" c n
-    for c in "$@"; do
-        n=$(last_size "$c")
-        case "$n" in ''|*[!0-9]*|0) echo "$even"; return ;; esac
-        [ -n "$mine" ] || mine=$n
-        total=$(( total + n ))
+# The first chain's budget in a two-chain job: $1 seconds left, then the two
+# chains. Splits evenly, and says so, when either size is unknown.
+share_of_two() {
+    local remaining=$1 even=$(( $1 / 2 )) first second n
+    first=$(last_size "$2")
+    second=$(last_size "$3")
+    for n in "$first" "$second"; do
+        case "$n" in
+            ''|*[!0-9]*|0) echo "── size of $2 or $3 unknown — splitting evenly" >&2
+                           echo "$even"; return ;;
+        esac
     done
-    local sized=$(( remaining * mine / total ))
-    local reserve=$(( even < CHAIN_RESERVE_SECS ? even : CHAIN_RESERVE_SECS ))
-    local most=$(( remaining - reserve * ($# - 1) ))
+    local sized=$(( remaining * first / (first + second) ))
+    local most=$(( remaining - CHAIN_RESERVE_SECS ))
     sized=$(( sized < most ? sized : most ))
     echo $(( sized > even ? sized : even ))
 }
@@ -231,8 +229,11 @@ for chain in $CHAINS; do
         failed="$failed $chain(no-budget)"
         continue
     fi
-    # shellcheck disable=SC2086 # the chain list is split on purpose
-    SWEEP_DEADLINE_SECS=$(share_for "$remaining" $(echo $CHAINS | cut -d' ' -f"$chains_done"-))
+    SWEEP_DEADLINE_SECS=$(( remaining / chains_left ))
+    if [ "$chains_total" -eq 2 ] && [ "$chains_left" -eq 2 ]; then
+        # shellcheck disable=SC2086 # the chain list is split on purpose
+        SWEEP_DEADLINE_SECS=$(share_of_two "$remaining" $CHAINS)
+    fi
     export SWEEP_DEADLINE_SECS
     echo "── $chain: budget $((SWEEP_DEADLINE_SECS / 60))m of $((remaining / 60))m left, $chains_left chain(s) to go"
 
