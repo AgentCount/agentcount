@@ -161,9 +161,13 @@ fi
 # been stopped at roughly forty minutes with its rows kept and its run marked
 # resumable, and the job would have gone on with fifteen hours to spare.
 #
-# An even split rather than one weighted by population, because the counts are
-# not known until each chain is enumerated — and the failure this prevents is
-# one chain taking ALL of it, which an even split already prevents.
+# An even split turned out to be too little for the big one: on 2027-01-01
+# mainnet needed 12.2 hours and got half the day, while billions behind it
+# needs under one. So a chain is also weighed by how many agents its last
+# finished run held, and gets whichever is larger: the even share or the
+# share by size. Never less than the even share of what is left, so a small
+# chain is not squeezed to minutes. If any waiting chain has no finished run,
+# its size is unknown and the split stays even.
 JOB_START=$(date +%s)
 # Slightly under the Cloud Run task timeout: the last chain's publish, the
 # index upload and the heartbeat all happen after the final sweep returns, and
@@ -184,10 +188,32 @@ chains_done=0
 # that said "0 already swept".
 OPERATOR_RESUME="${SWEEP_RESUME:-}"
 
+# Agents in the chain's last finished run. Prints nothing when there is none or
+# the database cannot say.
+last_size() {
+    psql "$DATABASE_URL" -tAc \
+        "SELECT count(*) FROM agent_snapshots WHERE chain = '$1' AND run_id =
+           (SELECT run_id FROM runs WHERE chain = '$1' AND status = 'finished'
+             ORDER BY finished_at DESC LIMIT 1)" 2>/dev/null | tr -d '[:space:]'
+}
+
+# $1 seconds left, then the chains still waiting, the one about to run first.
+share_for() {
+    local remaining=$1; shift
+    local even=$(( remaining / $# )) total=0 mine="" c n
+    for c in "$@"; do
+        n=$(last_size "$c")
+        case "$n" in ''|*[!0-9]*|0) echo "$even"; return ;; esac
+        [ -n "$mine" ] || mine=$n
+        total=$(( total + n ))
+    done
+    local sized=$(( remaining * mine / total ))
+    echo $(( sized > even ? sized : even ))
+}
+
 failed=""
 for chain in $CHAINS; do
-    # What this chain may have: the time left, split between it and everything
-    # still queued behind it. Exported for `sweeper`, whose watchdog compares
+    # What this chain may have: its part of the time left, see above. Exported for `sweeper`, whose watchdog compares
     # its projected finish against it (see DEFAULT_DEADLINE_SECS).
     elapsed=$(( $(date +%s) - JOB_START ))
     remaining=$(( JOB_BUDGET_SECS - elapsed ))
@@ -198,7 +224,8 @@ for chain in $CHAINS; do
         failed="$failed $chain(no-budget)"
         continue
     fi
-    SWEEP_DEADLINE_SECS=$(( remaining / chains_left ))
+    # shellcheck disable=SC2086 # the chain list is split on purpose
+    SWEEP_DEADLINE_SECS=$(share_for "$remaining" $(echo $CHAINS | cut -d' ' -f"$chains_done"-))
     export SWEEP_DEADLINE_SECS
     echo "── $chain: budget $((SWEEP_DEADLINE_SECS / 60))m of $((remaining / 60))m left, $chains_left chain(s) to go"
 
