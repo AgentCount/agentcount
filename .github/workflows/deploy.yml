@@ -1,0 +1,95 @@
+name: deploy
+
+# Releases what was merged: the image the weekly jobs use, and the API.
+#
+# The Google account it uses can upload to AgentCount's own image storage and
+# update this one API. Google accepts it only from this file on main.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "migrations/**"
+      - "scripts/**"
+      - "Cargo.*"
+      - "Dockerfile*"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      migrated:
+        description: "The new migrations have been applied by hand"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+# One release at a time, and never stop one halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  PROJECT: vippalo
+  REGION: europe-north1
+  REGISTRY: europe-north1-docker.pkg.dev
+  IMAGES: europe-north1-docker.pkg.dev/vippalo/agentcount
+  PROVIDER: projects/316005121052/locations/global/workloadIdentityPools/github-pool/providers/agentcount-deploy
+  ACCOUNT: agentcount-deploy@vippalo.iam.gserviceaccount.com
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - image: sweep
+            file: Dockerfile.sweep
+          - image: api
+            file: Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build
+        run: docker build --build-arg CHECKER_COMMIT="$GITHUB_SHA" -f "$FILE" -t "$IMAGES/$IMAGE:$GITHUB_SHA" .
+        env:
+          FILE: ${{ matrix.file }}
+          IMAGE: ${{ matrix.image }}
+      - name: verify the sweep image
+        if: matrix.image == 'sweep'
+        run: docker run --rm --entrypoint /opt/agentcount/scripts/verify-image.sh "$IMAGES/sweep:$GITHUB_SHA" "$GITHUB_SHA"
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        id: google
+        with:
+          workload_identity_provider: ${{ env.PROVIDER }}
+          service_account: ${{ env.ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - name: upload
+        run: |
+          echo "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
+          docker push "$IMAGES/$IMAGE:$GITHUB_SHA"
+        env:
+          TOKEN: ${{ steps.google.outputs.access_token }}
+          IMAGE: ${{ matrix.image }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.PROVIDER }}
+          service_account: ${{ env.ACCOUNT }}
+      - name: release
+        run: ./scripts/release.sh "$GITHUB_SHA"
+        env:
+          MIGRATED: ${{ inputs.migrated }}
