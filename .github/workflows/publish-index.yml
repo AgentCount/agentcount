@@ -1,0 +1,55 @@
+name: publish-index
+
+# Opens a pull request when a sweep has published runs this repository does
+# not list yet, and lets it merge by itself once the required checks pass.
+#
+# It uses the agentcount-ops app, because pull requests opened with the
+# built-in token do not start CI and could never pass.
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: publish-index
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/test_sync_index.py
+      - name: update the list
+        run: python3 scripts/sync-index.py
+      - name: anything new?
+        id: diff
+        run: git diff --quiet published-runs.json || echo "new=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: steps.diff.outputs.new == 'true'
+        id: app
+        with:
+          client-id: ${{ vars.OPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OPS_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: open the pull request
+        if: steps.diff.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          branch=data/published-runs
+          git config user.name "agentcount-ops[bot]"
+          git config user.email "agentcount-ops[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git commit -m "data: list newly published runs" published-runs.json
+          git push --force "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --head "$branch" --title "data: list newly published runs" \
+              --body "New runs from the public index. Every run listed before is unchanged."
+          fi
+          gh pr merge "$branch" --auto --squash
