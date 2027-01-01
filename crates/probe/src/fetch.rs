@@ -269,6 +269,10 @@ pub(crate) struct RawResponse {
     pub(crate) retry_after_secs: Option<u32>,
 }
 
+/// The longest we leave an IPFS gateway alone, whatever it asks for, so one
+/// wrong header cannot remove a gateway for the rest of a sweep.
+const MAX_GATEWAY_WAIT: Duration = Duration::from_secs(3600);
+
 /// One host's share of our politeness: how many of our requests it may be
 /// answering at once, and when the next one may start.
 ///
@@ -308,8 +312,8 @@ pub struct Prober {
     global: Arc<Semaphore>,
     per_host: Mutex<HashMap<String, Arc<HostLane>>>,
     /// Gateways that asked us to wait, and until when. Unlike a host lane's
-    /// backoff the wait is not clamped, because nobody waits it out: the
-    /// next gateway is asked instead.
+    /// backoff the wait may be long ([`MAX_GATEWAY_WAIT`]), because nobody
+    /// waits it out: the next gateway is asked instead.
     gateways_waiting: Mutex<HashMap<String, Instant>>,
     pub(crate) robots: RobotsCache,
     /// The product token this prober identifies itself with, in its
@@ -655,7 +659,13 @@ impl Prober {
                 }
             }
 
-            let sent = self.guarded_send(&current, out.via_gateway.as_deref());
+            // Only while we are still at the gateway: after a redirect, a wait
+            // is the other host's and says nothing about the gateway.
+            let gateway = out
+                .via_gateway
+                .as_deref()
+                .filter(|g| url::Url::parse(g).is_ok_and(|g| g.origin() == current.origin()));
+            let sent = self.guarded_send(&current, gateway);
             let resp = match sent.await {
                 Ok(r) => r,
                 Err(SendError::GatewayAskedToWait) => {
@@ -751,7 +761,7 @@ impl Prober {
     /// rate-limited host throttle the whole sweep instead of only itself.
     ///
     /// `gateway` is set when this request is one of several ways to get the
-    /// same document. Then a `Retry-After` is honoured in full by not asking,
+    /// same document. Then a `Retry-After` is honoured by not asking,
     /// rather than waited out: on 2027-01-01 waiting for one gateway held up
     /// every other agent in the sweep.
     pub(crate) async fn guarded_send(
@@ -842,7 +852,8 @@ impl Prober {
             && let Some(secs) = resp.retry_after_secs
         {
             if let Some(g) = gateway {
-                let until = Instant::now() + Duration::from_secs(u64::from(secs));
+                let wait = Duration::from_secs(u64::from(secs)).min(MAX_GATEWAY_WAIT);
+                let until = Instant::now() + wait;
                 let mut map = self.gateways_waiting.lock().expect("mutex poisoned");
                 map.insert(g.to_string(), until);
             }
@@ -1665,6 +1676,33 @@ mod tests {
         assert_eq!(out.error.as_deref(), Some("ipfs_all_gateways_failed"));
         assert!(out.http_status.is_none());
         assert!(out.retry_after_secs.is_none());
+    }
+
+    /// A gateway may redirect to a host the document's publisher controls.
+    #[tokio::test]
+    async fn another_hosts_wait_is_not_blamed_on_the_gateway() {
+        let other = waiting_gateway("900").await;
+        let elsewhere = format!("{}/ipfs/bafyfakecid", other.uri());
+        let gateway = MockServer::start().await;
+        allow_robots(&gateway).await;
+        Mock::given(method("GET"))
+            .and(path("/ipfs/bafyfakecid"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", elsewhere))
+            .mount(&gateway)
+            .await;
+        let prober = gateway_prober(&[&gateway]);
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        assert_eq!(out.gateway_attempts[0].http_status, Some(429));
+        assert!(!prober.gateway_asked_to_wait(&prober.ipfs_gateways[0]));
+    }
+
+    #[tokio::test]
+    async fn no_gateway_is_left_alone_for_more_than_an_hour() {
+        let busy = waiting_gateway("4294967295").await;
+        let prober = gateway_prober(&[&busy]);
+        prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let until = prober.gateways_waiting.lock().unwrap()[&prober.ipfs_gateways[0]];
+        assert!(until <= Instant::now() + Duration::from_secs(3600));
     }
 
     #[tokio::test]

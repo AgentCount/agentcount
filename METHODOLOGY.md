@@ -197,7 +197,7 @@ successful HTTP response within the timeout?
   **Since 2027-01-01** there are two gateways, `https://ipfs.io/ipfs/` and
   `https://gateway.pinata.cloud/ipfs/`, because `cloudflare-ipfs.com` no longer
   exists. A gateway that answers 429 or 503 with a `Retry-After` is not asked
-  again until that time has passed; the next gateway is asked instead. The
+  again until that time has passed, or one hour at most; the next gateway is asked instead. The
   skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
   no status, because it was not asked. If no gateway could serve the document the
   result is `error`, as before.

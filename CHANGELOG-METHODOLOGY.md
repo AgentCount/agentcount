@@ -25,7 +25,7 @@ Format per entry:
 **What changed.** Documents on `ipfs://` are asked for at one gateway after
 another. When a gateway answered with a `Retry-After`, we waited up to 120
 seconds and asked it again, and every other agent needing that gateway waited in
-line. Now we do not ask that gateway until the full time it named has passed, and
+line. Now we do not ask that gateway until the time it named has passed (one hour at most), and
 ask the next one meanwhile. The evidence says `gateway_asked_to_wait` for a
 gateway that was skipped. `cloudflare-ipfs.com`, which no longer exists, is
 removed from the list. The rule for a result has not changed: a 2xx from any
