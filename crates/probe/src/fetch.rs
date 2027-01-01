@@ -1744,7 +1744,6 @@ mod tests {
         assert!(out.retry_after_secs.is_none());
     }
 
-    /// A gateway may redirect to a host the document's publisher controls.
     /// As if every wait were over: the gateways' and the hosts' own.
     fn free_everything(prober: &Prober) {
         prober.gateways_waiting.lock().unwrap().clear();
@@ -1809,6 +1808,7 @@ mod tests {
         assert!(prober.owing_gateway_free_at(&out).is_some());
     }
 
+    /// A gateway may redirect to a host the document's publisher controls.
     #[tokio::test]
     async fn another_hosts_wait_is_not_blamed_on_the_gateway() {
         let other = waiting_gateway("900").await;

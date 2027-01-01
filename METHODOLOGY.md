@@ -202,7 +202,9 @@ successful HTTP response within the timeout?
   skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
   no status, because it was not asked. If no gateway served the document but one
   turned us away, the agent is set aside. When the rest of the run is done, the
-  gateways that turned us away are asked again, for at most 90 minutes. If no gateway could serve the document by then, the result is `error`,
+  gateways that turned us away are asked again, for at most 90 minutes, or less if the run's
+  time is nearly up. A refusal from a site the gateway redirected us to counts as
+  an answer. If no gateway could serve the document by then, the result is `error`,
   as before.
 - **Evidence:** `uri` (from `tokenURI()`), `final_url` actually fetched,
   `http_status`, `elapsed_ms`, `fetched_at`, and, where applicable,
@@ -903,6 +905,13 @@ differently, that's called out rather than glossed over.
   not be able to hold a share of a sweep for an hour — the value the origin
   asked for is recorded in the rung's evidence (`retry_after`) either way, so a
   reader can see we were asked for more than we gave.
+  **IPFS gateways are the exception, since 2027-01-01.** The same document can
+  be had from another gateway, so nothing has to wait in line: a gateway that
+  answers 429 or 503 gets no further `ipfs://` request until the time it named
+  has passed, for at least a minute and at most an hour. It may then be asked
+  once more for a document it turned us away for, at the end of the run (see
+  rung 2), and again after each new wait while that round lasts. The evidence
+  shows that it turned us away, but not the time it named.
 - **Rung 6 is stricter than one-per-agent, deliberately.** It is one request
   per *distinct URL*, not per agent, and above that a **per-host budget of
   500 distinct URLs per run**. Without it the largest operator in the census
