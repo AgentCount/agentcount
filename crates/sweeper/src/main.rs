@@ -47,6 +47,7 @@
 //! mean tuning one starves the other.
 
 mod export;
+mod postponed;
 // `store` moved into this crate's library so the `liveness` binary (rung 6)
 // writes to the same tables through the same code — see `src/lib.rs`.
 // `export` stays private here: only a full sweep produces `data/<run_id>/`.
@@ -337,7 +338,17 @@ fn minter_budget_within(stall_secs: u64) -> std::time::Duration {
 /// which is also how the throughput check knows to stay quiet. The watchdog
 /// starts before enumeration on purpose: the startup grace exists to cover
 /// exactly that stretch.
-fn spawn_stall_watchdog(db: store::Db, run_id: Uuid, target: std::sync::Arc<AtomicI64>) {
+///
+/// `patient_until` is a Unix time set by the run itself when it is waiting on
+/// purpose for an IPFS gateway (see `postponed`). Until then, writing nothing
+/// is neither a stall nor a rate. It has an end, so a run that wedges while
+/// waiting is still caught.
+fn spawn_stall_watchdog(
+    db: store::Db,
+    run_id: Uuid,
+    target: std::sync::Arc<AtomicI64>,
+    patient_until: std::sync::Arc<AtomicI64>,
+) {
     let timeout = std::time::Duration::from_secs(stall_timeout_secs());
     let startup = std::time::Duration::from_secs(startup_grace_secs());
     let deadline = std::time::Duration::from_secs(deadline_secs());
@@ -361,6 +372,12 @@ fn spawn_stall_watchdog(db: store::Db, run_id: Uuid, target: std::sync::Arc<Atom
             tokio::time::sleep(poll).await;
             match db.swept_count(run_id).await {
                 Ok(n) => {
+                    if Utc::now().timestamp() < patient_until.load(Ordering::Relaxed) {
+                        last_count = n;
+                        last_change = std::time::Instant::now();
+                        hopeless_since = None;
+                        continue;
+                    }
                     if n > 0 && sample.is_none() {
                         sample = Some((std::time::Instant::now(), n));
                     }
@@ -836,7 +853,14 @@ async fn sweep() -> Result<()> {
     // 0 means "not enumerated yet", which keeps the throughput watchdog quiet
     // until there is a target to measure against.
     let sweep_target = std::sync::Arc::new(AtomicI64::new(0));
-    spawn_stall_watchdog(db.clone(), run_id, sweep_target.clone());
+    let patient_until = std::sync::Arc::new(AtomicI64::new(0));
+    spawn_stall_watchdog(
+        db.clone(),
+        run_id,
+        sweep_target.clone(),
+        patient_until.clone(),
+    );
+    let run_started = std::time::Instant::now();
 
     let mut ids = registry.enumerate_agent_ids(pinned).await?;
     let discovered = ids.len();
@@ -1013,7 +1037,35 @@ async fn sweep() -> Result<()> {
     // destroys the runs it cannot measure and reports them as too slow.
     sweep_target.store(planned as i64, Ordering::Relaxed);
 
-    let mut stream = stream::iter(ids)
+    // Agents every IPFS gateway turned away, kept for the end of the run. Not
+    // written until then, so a run that is stopped and resumed reads them again.
+    let set_aside = std::sync::Mutex::new(Vec::new());
+    let ask_again = stream::once(async {
+        let agents = std::mem::take(&mut *set_aside.lock().expect("mutex poisoned"));
+        let window = std::time::Duration::from_secs(deadline_secs());
+        let budget = postponed::budget(window, run_started.elapsed());
+        if !agents.is_empty() {
+            tracing::info!(
+                "{} agents were turned away by every IPFS gateway; asking again for up to {} min",
+                agents.len(),
+                budget.as_secs() / 60
+            );
+            // Ten minutes more than the budget, to write the ones left over.
+            let patience = Utc::now().timestamp() + budget.as_secs() as i64 + 600;
+            patient_until.store(patience, Ordering::Relaxed);
+        }
+        postponed::ask_again(
+            agents,
+            tokio::time::Instant::now() + budget,
+            postponed::PAUSE,
+            || prober.gateway_free_at().map(Into::into),
+            async |s: &chain::AgentSnapshot| prober.fetch(&s.agent_uri).await,
+        )
+    })
+    .flatten()
+    .map(|(id, s, outcome)| (id, Ok((s, outcome))));
+
+    let stream = stream::iter(ids)
         .map(|id| {
             let registry = &registry;
             async move { (id, registry.snapshot(id, pinned).await) }
@@ -1032,6 +1084,18 @@ async fn sweep() -> Result<()> {
             }
         })
         .buffer_unordered(fetch_concurrency())
+        .filter_map(|(id, result)| {
+            let keep = match result {
+                Ok((s, outcome)) if outcome.no_gateway_answered() => {
+                    let mut agents = set_aside.lock().expect("mutex poisoned");
+                    agents.push((id, s, outcome));
+                    None
+                }
+                other => Some((id, other)),
+            };
+            std::future::ready(keep)
+        })
+        .chain(ask_again)
         // Stage 3: the Reputation Registry read for rung 7.
         //
         // This used to happen in the consumer loop below, one agent at a time,
@@ -1090,6 +1154,7 @@ async fn sweep() -> Result<()> {
             }
         })
         .buffer_unordered(rpc_concurrency());
+    let mut stream = std::pin::pin!(stream);
 
     // Session-local, but see the `planned` comment above: because `ids` here
     // is exactly `planned` minus `already_swept`, every id in it is attempted

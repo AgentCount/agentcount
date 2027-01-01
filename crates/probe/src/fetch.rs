@@ -208,6 +208,17 @@ impl FetchOutcome {
         }
     }
 
+    /// Every IPFS gateway turned us away, now or earlier, so none has said
+    /// anything about the document. Asking later may still get an answer.
+    /// A 404 or a timeout is not this: that gateway was asked and had its turn.
+    pub fn no_gateway_answered(&self) -> bool {
+        !self.gateway_attempts.is_empty()
+            && self.gateway_attempts.iter().all(|a| {
+                matches!(a.http_status, Some(429 | 503))
+                    || a.error.as_deref() == Some(GATEWAY_ASKED_TO_WAIT)
+            })
+    }
+
     /// Reduce this outcome's raw [`scheme`](FetchOutcome::scheme) label to the
     /// six buckets `checks::ResolvableInput` and the `http_archive.scheme`
     /// column agree on: `"empty"`, `"unsupported"`, `"data"`, `"http"`,
@@ -268,6 +279,9 @@ pub(crate) struct RawResponse {
     /// lane by the time this is returned — this copy is for the record.
     pub(crate) retry_after_secs: Option<u32>,
 }
+
+/// The recorded reason a gateway was not asked.
+const GATEWAY_ASKED_TO_WAIT: &str = "gateway_asked_to_wait";
 
 /// The longest we leave an IPFS gateway alone, whatever it asks for, so one
 /// wrong header cannot remove a gateway for the rest of a sweep.
@@ -499,6 +513,18 @@ impl Prober {
             .is_some_and(|until| *until > Instant::now())
     }
 
+    /// When an IPFS gateway may next be asked; `None` if one may be asked now.
+    pub fn gateway_free_at(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let map = self.gateways_waiting.lock().expect("mutex poisoned");
+        let mut earliest: Option<Instant> = None;
+        for gateway in &self.ipfs_gateways {
+            let until = *map.get(gateway).filter(|until| **until > now)?;
+            earliest = Some(earliest.map_or(until, |e| e.min(until)));
+        }
+        earliest
+    }
+
     /// Fetch one agent's declared URI. Infallible by design: every failure
     /// mode is a recorded [`FetchOutcome`], never an `Err` that would abort a
     /// 60,000-agent sweep.
@@ -669,7 +695,7 @@ impl Prober {
             let resp = match sent.await {
                 Ok(r) => r,
                 Err(SendError::GatewayAskedToWait) => {
-                    out.error = Some("gateway_asked_to_wait".into());
+                    out.error = Some(GATEWAY_ASKED_TO_WAIT.into());
                     out.elapsed_ms = Some(elapsed_ms(start));
                     return out;
                 }
@@ -794,6 +820,9 @@ impl Prober {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
+        if asked_to_wait() {
+            return Err(SendError::GatewayAskedToWait);
+        }
 
         let _global_permit = self
             .global
@@ -855,7 +884,9 @@ impl Prober {
                 let wait = Duration::from_secs(u64::from(secs)).min(MAX_GATEWAY_WAIT);
                 let until = Instant::now() + wait;
                 let mut map = self.gateways_waiting.lock().expect("mutex poisoned");
-                map.insert(g.to_string(), until);
+                // Two answers can be on their way at once. Keep the longer wait.
+                let longest = map.entry(g.to_string()).or_insert(until);
+                *longest = until.max(*longest);
             }
             lane.back_off(Duration::from_secs(u64::from(secs)).min(MAX_HONOURED_RETRY_AFTER));
         }
@@ -1679,6 +1710,25 @@ mod tests {
     }
 
     /// A gateway may redirect to a host the document's publisher controls.
+    #[tokio::test]
+    async fn only_being_turned_away_by_every_gateway_counts_as_no_answer() {
+        let busy = waiting_gateway("900").await;
+        let lacks_it = mock_gateway(404, None).await;
+        let one = gateway_prober(&[&busy]);
+        assert!(one.gateway_free_at().is_none());
+        for _ in 0..2 {
+            // Turned away, then not asked.
+            let out = one.fetch_ipfs_chain("bafyfakecid", false).await;
+            assert!(out.no_gateway_answered(), "{:?}", out.gateway_attempts);
+        }
+        assert!(one.gateway_free_at().is_some());
+
+        let two = gateway_prober(&[&busy, &lacks_it]);
+        let out = two.fetch_ipfs_chain("bafyfakecid", false).await;
+        assert!(!out.no_gateway_answered(), "a 404 is an answer");
+        assert!(two.gateway_free_at().is_none(), "the other may be asked");
+    }
+
     #[tokio::test]
     async fn another_hosts_wait_is_not_blamed_on_the_gateway() {
         let other = waiting_gateway("900").await;

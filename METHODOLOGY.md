@@ -174,33 +174,35 @@ successful HTTP response within the timeout?
   them. A report that splits agents into "inline" and "fetched over the
   network" must read the evidence, or it will describe 3,128 agents as running
   a server that was never contacted.
-- **`ipfs://` is tried against up to three gateways, in sequence (P0 FIX 8,
+- **`ipfs://` is tried against two gateways (three before 2027-01-01), in sequence (P0 FIX 8,
   2026-07-29 — reverses a 2026-07-28 ruling).** The earlier ruling used one
   disclosed gateway (`ipfs.io`), specifically so a failure would be honestly
   attributable to either the agent or the gateway. The owner has reversed
   that ruling: a single gateway's outage was itself becoming indistinguishable
   from an agent's content being genuinely unpinned, which defeats the
   original goal. `https://ipfs.io/ipfs/`, `https://cloudflare-ipfs.com/ipfs/`,
-  and `https://gateway.pinata.cloud/ipfs/` are now tried in that order; the
+  and `https://gateway.pinata.cloud/ipfs/` were tried in that order; the
   first to answer HTTP 2xx wins. Evidence records every gateway attempted,
   each one's own status (`gateway_attempts`), and which one (if any) won
-  (`via_gateway`) — the whole chain, not just the winner. **If all three
-  gateways fail, this rung records `error`, never `fail`**: we cannot
+  (`via_gateway`) — the whole chain, not just the winner. **If every
+  gateway fails, this rung records `error`, never `fail`**: we cannot
   distinguish a CID no gateway has pinned from a problem on our end, and
   claiming otherwise would be a claim we cannot support. This affects the
   3,588 `ipfs://` agents in the reference population; see
   `CHANGELOG-METHODOLOGY.md`'s FIX-8 entry. The existing politeness rules
   (per-host concurrency cap, `robots.txt`, timeouts, the SSRF netguard on
-  every hop) apply to each gateway host independently — three gateways are
-  three hosts, not one host tried three times, so none of them can starve
+  every hop) apply to each gateway host independently — two gateways are
+  two hosts, not one host tried twice, so neither of them can starve
   the others' budget or bypass the cap.
   **Since 2027-01-01** there are two gateways, `https://ipfs.io/ipfs/` and
   `https://gateway.pinata.cloud/ipfs/`, because `cloudflare-ipfs.com` no longer
   exists. A gateway that answers 429 or 503 with a `Retry-After` is not asked
   again until that time has passed, or one hour at most; the next gateway is asked instead. The
   skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
-  no status, because it was not asked. If no gateway could serve the document the
-  result is `error`, as before.
+  no status, because it was not asked. Agents that every gateway turned away are
+  set aside and asked about again when the rest of the run is done, for at most 90
+  minutes. If no gateway could serve the document by then, the result is `error`,
+  as before.
 - **Evidence:** `uri` (from `tokenURI()`), `final_url` actually fetched,
   `http_status`, `elapsed_ms`, `fetched_at`, and, where applicable,
   `data_uri_variant`/`data_uri_algorithm` (inline `data:` documents),
