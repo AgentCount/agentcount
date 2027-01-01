@@ -194,6 +194,13 @@ successful HTTP response within the timeout?
   every hop) apply to each gateway host independently — three gateways are
   three hosts, not one host tried three times, so none of them can starve
   the others' budget or bypass the cap.
+  **Since 2027-01-01** there are two gateways, `https://ipfs.io/ipfs/` and
+  `https://gateway.pinata.cloud/ipfs/`, because `cloudflare-ipfs.com` no longer
+  exists. A gateway that answers 429 or 503 with a `Retry-After` is not asked
+  again until that time has passed; the next gateway is asked instead. The
+  skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
+  no status, because it was not asked. If no gateway could serve the document the
+  result is `error`, as before.
 - **Evidence:** `uri` (from `tokenURI()`), `final_url` actually fetched,
   `http_status`, `elapsed_ms`, `fetched_at`, and, where applicable,
   `data_uri_variant`/`data_uri_algorithm` (inline `data:` documents),

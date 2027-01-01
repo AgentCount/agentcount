@@ -704,7 +704,6 @@ fn ipfs_gateways() -> Vec<String> {
         .unwrap_or_else(|| {
             vec![
                 "https://ipfs.io/ipfs/".to_string(),
-                "https://cloudflare-ipfs.com/ipfs/".to_string(),
                 "https://gateway.pinata.cloud/ipfs/".to_string(),
             ]
         })
@@ -1390,7 +1389,7 @@ mod tests {
     fn gateways() -> Vec<String> {
         vec![
             "https://ipfs.io/ipfs/".to_string(),
-            "https://cloudflare-ipfs.com/ipfs/".to_string(),
+            "https://gateway.pinata.cloud/ipfs/".to_string(),
         ]
     }
 

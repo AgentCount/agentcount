@@ -20,6 +20,31 @@ Format per entry:
 
 ---
 
+## 2027-01-01 — An IPFS gateway that asks us to wait is left alone
+
+**What changed.** Documents on `ipfs://` are asked for at one gateway after
+another. When a gateway answered with a `Retry-After`, we waited up to 120
+seconds and asked it again, and every other agent needing that gateway waited in
+line. Now we do not ask that gateway until the full time it named has passed, and
+ask the next one meanwhile. The evidence says `gateway_asked_to_wait` for a
+gateway that was skipped. `cloudflare-ipfs.com`, which no longer exists, is
+removed from the list. The rule for a result has not changed: a 2xx from any
+gateway counts, and if none can serve the document the result is `error`, never
+`fail`. Agents that name an ordinary web address are not affected.
+
+**Why.** On 2027-01-01 the Ethereum sweep fell from 91 agents a minute to 1.4 and
+was stopped. Five requests to `ipfs.io` the same day, from another network, were
+all answered 429 with `Retry-After: 900`. A test reproduces the stall. The old
+behaviour was also less polite: it asked again after 120 seconds when told 900.
+
+**Measured effect.** Not yet measured. 1,419 of 57,191 Ethereum agents in the run
+of 2026-12-18 use `ipfs://`; 643 passed, 775 were `error` and 1 was `fail`. All
+643 were served by `gateway.pinata.cloud`, so the gateway that matters is
+unchanged. Runs that began before this change and are resumed after it contain
+results from both; each row's `gateway_attempts` shows which.
+
+---
+
 ## 2027-01-01 — The seller crawl reads the whole catalog again
 
 **What changed.** The crawl stopped after 500 pages, whatever the size of the
