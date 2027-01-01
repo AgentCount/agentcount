@@ -1,0 +1,64 @@
+name: owner-gate
+
+# A change to a protected path waits for the label `filip-approved`. A new
+# commit removes the label, so an approval covers only what was approved.
+#
+# `pull_request_target` runs the version of this file that is on main, so a
+# pull request cannot edit its own gate. For the same reason this job must
+# never check out or run anything from the pull request. It only reads the list
+# of changed files through the API.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: owner-gate-${{ github.event.pull_request.number }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      ACTION: ${{ github.event.action }}
+      PROTECTED: >-
+        crates/checks/ crates/sellers/ crates/payments/ migrations/ spec/ .github/ METHODOLOGY.md CHANGELOG-METHODOLOGY.md LICENSE GOVERNANCE.md TRADEMARK.md SECURITY.md
+    steps:
+      - name: decide
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = synchronize ] || [ "$ACTION" = reopened ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/filip-approved" >/dev/null 2>&1 || true
+          fi
+          # A renamed file counts under both its names.
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > files.txt
+          total=$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)
+          hit=""
+          while IFS= read -r file; do
+            for path in $PROTECTED; do
+              case "$path" in
+                */) case "$file" in "$path"*) hit="$file" ;; esac ;;
+                *) if [ "$file" = "$path" ]; then hit="$file"; fi ;;
+              esac
+            done
+          done < files.txt
+          # GitHub lists at most 3,000 files. Past that, the list proves nothing.
+          if [ "$total" -ge 3000 ]; then hit="too many files to check"; fi
+          state=success; text="No protected path is changed"
+          if [ -n "$hit" ]; then
+            if gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx filip-approved; then
+              text="Approved by the maintainer"
+            else
+              state=failure; text="Needs the maintainer: ${hit:0:90}"
+            fi
+          fi
+          gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context=owner-gate -f description="$text" --jq '.state + ": " + .description'
