@@ -176,8 +176,13 @@ impl Prober {
                 return RobotsRules::Unavailable(format!("ssrf_blocked: {reason}"));
             }
 
-            let resp = match self.guarded_send(&current).await {
+            let resp = match self.guarded_send(&current, None).await {
                 Ok(r) => r,
+                // Cannot happen: only a request sent for a gateway gives way,
+                // and this one is not. Ours, if it ever does.
+                Err(SendError::GatewayAskedToWait) => {
+                    return RobotsRules::Unavailable("robots.txt was not asked for".into());
+                }
                 Err(SendError::Timeout) => {
                     return RobotsRules::Unavailable("timeout fetching robots.txt".into());
                 }

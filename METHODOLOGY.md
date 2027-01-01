@@ -174,26 +174,38 @@ successful HTTP response within the timeout?
   them. A report that splits agents into "inline" and "fetched over the
   network" must read the evidence, or it will describe 3,128 agents as running
   a server that was never contacted.
-- **`ipfs://` is tried against up to three gateways, in sequence (P0 FIX 8,
+- **`ipfs://` is tried against two gateways (three before 2027-01-01), in sequence (P0 FIX 8,
   2026-07-29 — reverses a 2026-07-28 ruling).** The earlier ruling used one
   disclosed gateway (`ipfs.io`), specifically so a failure would be honestly
   attributable to either the agent or the gateway. The owner has reversed
   that ruling: a single gateway's outage was itself becoming indistinguishable
   from an agent's content being genuinely unpinned, which defeats the
   original goal. `https://ipfs.io/ipfs/`, `https://cloudflare-ipfs.com/ipfs/`,
-  and `https://gateway.pinata.cloud/ipfs/` are now tried in that order; the
+  and `https://gateway.pinata.cloud/ipfs/` were tried in that order; the
   first to answer HTTP 2xx wins. Evidence records every gateway attempted,
   each one's own status (`gateway_attempts`), and which one (if any) won
-  (`via_gateway`) — the whole chain, not just the winner. **If all three
-  gateways fail, this rung records `error`, never `fail`**: we cannot
+  (`via_gateway`) — the whole chain, not just the winner. **If every
+  gateway fails, this rung records `error`, never `fail`**: we cannot
   distinguish a CID no gateway has pinned from a problem on our end, and
   claiming otherwise would be a claim we cannot support. This affects the
   3,588 `ipfs://` agents in the reference population; see
   `CHANGELOG-METHODOLOGY.md`'s FIX-8 entry. The existing politeness rules
   (per-host concurrency cap, `robots.txt`, timeouts, the SSRF netguard on
-  every hop) apply to each gateway host independently — three gateways are
-  three hosts, not one host tried three times, so none of them can starve
+  every hop) apply to each gateway host independently — two gateways are
+  two hosts, not one host tried twice, so neither of them can starve
   the others' budget or bypass the cap.
+  **Since 2027-01-01** there are two gateways, `https://ipfs.io/ipfs/` and
+  `https://gateway.pinata.cloud/ipfs/`, because `cloudflare-ipfs.com` no longer
+  exists. A gateway that answers 429 or 503 is not asked again until the time it
+  named in `Retry-After` has passed, for at least a minute and at most an hour;
+  the next gateway is asked instead. The
+  skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
+  no status, because it was not asked. If no gateway served the document but one
+  turned us away, the agent is set aside. When the rest of the run is done, the
+  gateways that turned us away are asked again, for at most 90 minutes, or less if the run's
+  time is nearly up. A refusal from a site the gateway redirected us to counts as
+  an answer. If no gateway could serve the document by then, the result is `error`,
+  as before.
 - **Evidence:** `uri` (from `tokenURI()`), `final_url` actually fetched,
   `http_status`, `elapsed_ms`, `fetched_at`, and, where applicable,
   `data_uri_variant`/`data_uri_algorithm` (inline `data:` documents),
@@ -893,6 +905,13 @@ differently, that's called out rather than glossed over.
   not be able to hold a share of a sweep for an hour — the value the origin
   asked for is recorded in the rung's evidence (`retry_after`) either way, so a
   reader can see we were asked for more than we gave.
+  **IPFS gateways are the exception, since 2027-01-01.** The same document can
+  be had from another gateway, so nothing has to wait in line: a gateway that
+  answers 429 or 503 gets no further `ipfs://` request until the time it named
+  has passed, for at least a minute and at most an hour. It may then be asked
+  once more for a document it turned us away for, at the end of the run (see
+  rung 2), and again after each new wait while that round lasts. The evidence
+  shows that it turned us away, but not the time it named.
 - **Rung 6 is stricter than one-per-agent, deliberately.** It is one request
   per *distinct URL*, not per agent, and above that a **per-host budget of
   500 distinct URLs per run**. Without it the largest operator in the census
