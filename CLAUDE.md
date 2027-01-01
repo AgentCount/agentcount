@@ -35,9 +35,10 @@ claim about real businesses.
 ## Operational shape
 
 - GCP project `vippalo`, region `europe-north1`.
-- Four Cloud Run jobs on a four-day rota: `agentcount-sweep` (nine chains,
+- Five Cloud Run jobs on a five-day rota: `agentcount-sweep` (seven chains,
   Mon), `agentcount-sweep-bsc` (Tue), `agentcount-sweep-base` (Wed),
-  `agentcount-sellers` (Thu). All share one image, `sweep:latest`, by tag.
+  `agentcount-sellers` (Thu), `agentcount-sweep-heavy` (mainnet and billions,
+  Fri). All share one image, `sweep:latest`, by tag.
 - Two dead man's switches, and they must stay separate: the census pings
   `HEARTBEAT_URL`, the Seller Census pings `SELLER_HEARTBEAT_URL`. Pointing
   both at one monitor lets a healthy Thursday vouch for a Monday that never
