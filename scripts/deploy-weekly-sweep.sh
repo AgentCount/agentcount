@@ -75,6 +75,9 @@ REGION="${REGION:-europe-north1}"
 INSTANCE="${INSTANCE:?set INSTANCE, e.g. project:region:agentcount-db}"
 REPO="${REPO:-agentcount}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${REPO}/sweep:latest"
+# Reads AgentCount's own secrets and writes to its own bucket. The project's
+# default account can read every product's secrets, so it is not used here.
+RUNTIME_SA="agentcount-runtime@${PROJECT}.iam.gserviceaccount.com"
 
 # The commit being deployed, stamped into every run this image produces.
 # A dirty tree is marked as such rather than claiming to be the commit: a sweep
@@ -119,47 +122,8 @@ steps:
     args: ['build', '--build-arg', 'CHECKER_COMMIT=${COMMIT}',
            '-f', 'Dockerfile.sweep', '-t', '${IMAGE}', '.']
   - name: '${IMAGE}'
-    entrypoint: /bin/sh
-    args:
-      - -c
-      - |
-        stamp="\$(sweeper --version)"
-        echo "image reports: \$stamp"
-        case "\$stamp" in
-          *"checker_commit=${COMMIT}") echo "stamp verified" ;;
-          *) echo "FATAL: expected checker_commit=${COMMIT}"; exit 1 ;;
-        esac
-        # The Seller Census half of the image, asked the same question. The
-        # failure this guards against is a binary that is missing or built for
-        # the wrong architecture: the job deploys cleanly, and nothing notices
-        # until 06:00 on a Thursday.
-        #
-        # The test is EXIT STATUS, not message text. POSIX gives the shell 127
-        # for a command it could not find and 126 for one it could not
-        # execute; any other status came from the binary, which means the
-        # loader ran it. These four have no --version and no --help, so they
-        # are run bare and answer "DATABASE_URL must be set" — an
-        # application-level complaint, and proof of exactly what is being
-        # tested.
-        #
-        # Reading the message instead fails in both directions, and did: a
-        # blacklist of loader strings matched the "environment variable not
-        # found" inside that healthy complaint and failed a good image, while
-        # the loader writes its own refusals to the CALLER's stderr, so a
-        # shell that did not capture them would have passed a missing binary.
-        # The status is set either way.
-        for b in seller-crawl seller-probe seller-settle seller-delta seller-heartbeat; do
-          out="\$(\$b 2>&1)"; rc=\$?
-          case "\$rc" in
-            127) echo "FATAL: \$b is not in the image"; exit 1 ;;
-            126) echo "FATAL: \$b could not execute (wrong architecture?): \$out"; exit 1 ;;
-            *) echo "  \$b executes (exit \$rc)" ;;
-          esac
-        done
-        # rung 4 spends money and has no binary yet; when seller-shop exists it
-        # joins the loop above, Dockerfile.sweep, and seller-sweep.sh together.
-        test -x /usr/local/bin/seller-sweep || { echo "FATAL: seller-sweep missing"; exit 1; }
-        echo "seller binaries verified"
+    entrypoint: /opt/agentcount/scripts/verify-image.sh
+    args: ['${COMMIT}']
 images: ['${IMAGE}']
 EOF
 
@@ -224,6 +188,7 @@ echo "==> 3/4 the Cloud Run Jobs"
 gcloud run jobs deploy agentcount-sweep \
     --project "$PROJECT" --region "$REGION" \
     --image "$IMAGE" \
+    --service-account "$RUNTIME_SA" \
     --set-cloudsql-instances "$INSTANCE" \
     --set-secrets "$(secrets_for "$CHAINS")" \
     --set-env-vars "DATA_BUCKET=gs://agentcount-data,SWEEP_CHAINS=${CHAINS}${HEARTBEAT_URL:+,HEARTBEAT_URL=$HEARTBEAT_URL}" \
@@ -238,6 +203,7 @@ gcloud run jobs deploy agentcount-sweep \
 gcloud run jobs deploy agentcount-sweep-bsc \
     --project "$PROJECT" --region "$REGION" \
     --image "$IMAGE" \
+    --service-account "$RUNTIME_SA" \
     --set-cloudsql-instances "$INSTANCE" \
     --set-secrets "$(secrets_for bsc)" \
     --set-env-vars "DATA_BUCKET=gs://agentcount-data,SWEEP_CHAINS=bsc${HEARTBEAT_URL:+,HEARTBEAT_URL=$HEARTBEAT_URL}" \
@@ -262,6 +228,7 @@ gcloud run jobs deploy agentcount-sweep-bsc \
 gcloud run jobs deploy agentcount-sweep-base \
     --project "$PROJECT" --region "$REGION" \
     --image "$IMAGE" \
+    --service-account "$RUNTIME_SA" \
     --set-cloudsql-instances "$INSTANCE" \
     --set-secrets "$(secrets_for base)" \
     --set-env-vars "DATA_BUCKET=gs://agentcount-data,SWEEP_CHAINS=base${HEARTBEAT_URL:+,HEARTBEAT_URL=$HEARTBEAT_URL}" \
@@ -302,6 +269,7 @@ fi
 gcloud run jobs deploy agentcount-sweep-heavy \
     --project "$PROJECT" --region "$REGION" \
     --image "$IMAGE" \
+    --service-account "$RUNTIME_SA" \
     --set-cloudsql-instances "$INSTANCE" \
     --set-secrets "$(secrets_for "$CHAINS_HEAVY")" \
     --set-env-vars "DATA_BUCKET=gs://agentcount-data,SWEEP_CHAINS=${CHAINS_HEAVY}${HEARTBEAT_URL:+,HEARTBEAT_URL=$HEARTBEAT_URL}" \
@@ -313,6 +281,7 @@ gcloud run jobs deploy agentcount-sweep-heavy \
 gcloud run jobs deploy agentcount-sellers \
     --project "$PROJECT" --region "$REGION" \
     --image "$IMAGE" \
+    --service-account "$RUNTIME_SA" \
     --command seller-sweep \
     --set-cloudsql-instances "$INSTANCE" \
     --set-secrets "$(secrets_for base)" \
