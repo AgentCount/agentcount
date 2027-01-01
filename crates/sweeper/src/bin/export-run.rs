@@ -132,6 +132,18 @@ type ArchiveRow = (
     Option<String>,
 );
 
+/// How many agents are joined in memory at once. Memory now follows this number
+/// rather than the size of the chain.
+const AGENTS_PER_BATCH: usize = 5_000;
+
+/// The lowest and highest agent id in a batch, `None` when it is empty.
+fn id_range(ids: impl Iterator<Item = i64>) -> Option<(i64, i64)> {
+    ids.fold(None, |range, id| match range {
+        None => Some((id, id)),
+        Some((lo, hi)) => Some((lo.min(id), hi.max(id))),
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -173,10 +185,14 @@ async fn main() -> Result<()> {
 
     tracing::info!("rebuilding export for run {run_id} ({chain})");
 
-    // One query per table, joined in memory by agent id. Simpler than a wide
-    // join with three left sides, and the largest run is 244,208 agents —
-    // large, but not large enough to be worth streaming for a tool that runs
-    // once per run.
+    // Snapshots are read whole, because they are small. Check results and
+    // archive summaries are read a batch of agents at a time, below.
+    //
+    // All three used to be read whole, on the reasoning that the largest run
+    // was 244,208 agents. BNB Chain passed 420,000 in December 2026, its 2.8
+    // million check results no longer fitted in the job's 8 GiB, and the kernel
+    // killed this step after every finished sweep: three complete censuses in a
+    // row were never published.
     // `token_id::text`, not `token_id`. The column is NUMERIC because a token
     // id is a uint256 and does not fit any integer type Postgres has — and it
     // must stay a STRING all the way to the JSON file for the same reason a
@@ -193,75 +209,93 @@ async fn main() -> Result<()> {
     .await
     .context("loading snapshots")?;
 
-    let checks: Vec<CheckRow> = sqlx::query_as(
-        "SELECT agent_id, rung, name, status, evidence, checked_at \
-               FROM check_results WHERE run_id = $1 ORDER BY agent_id, rung",
-    )
-    .bind(run_id)
-    .fetch_all(&db.pool)
-    .await
-    .context("loading check results")?;
-
-    let archives: Vec<ArchiveRow> = sqlx::query_as(
-        "SELECT agent_id, http_status, content_type, body_bytes, body_sha256, final_url \
-               FROM http_archive WHERE run_id = $1",
-    )
-    .bind(run_id)
-    .fetch_all(&db.pool)
-    .await
-    .context("loading archive summaries")?;
-
-    let mut checks_by_agent: std::collections::HashMap<i64, Vec<serde_json::Value>> =
-        std::collections::HashMap::new();
-    for (agent_id, rung, name, status, evidence, checked_at) in checks {
-        checks_by_agent
-            .entry(agent_id)
-            .or_default()
-            .push(serde_json::json!({
-                "rung": rung,
-                "name": name,
-                "status": status,
-                "evidence": evidence,
-                "checked_at": checked_at.to_rfc3339(),
-            }));
-    }
-    let archive_by_agent: std::collections::HashMap<i64, _> =
-        archives.into_iter().map(|a| (a.0, a)).collect();
-
     let dir = std::path::Path::new("data")
         .join(run_id.to_string())
         .join(&chain);
     std::fs::create_dir_all(&dir).context("creating the export directory")?;
 
     let swept = snapshots.len();
-    for (agent_id, token_id, owner, agent_uri, block_number, minter, reg_tx, reg_block) in snapshots
-    {
-        let a = archive_by_agent.get(&agent_id);
-        let file = AgentFile {
-            run_id: run_id.to_string(),
-            chain: chain.clone(),
-            agent_id,
-            token_id,
-            owner,
-            agent_uri,
-            block_number,
-            minter,
-            registration_tx_hash: reg_tx,
-            registration_block: reg_block,
-            checks: serde_json::Value::Array(checks_by_agent.remove(&agent_id).unwrap_or_default()),
-            checker_commit: run.5.clone(),
-            spec_commit: run.6.clone(),
-            http_status: a.and_then(|a| a.1),
-            content_type: a.and_then(|a| a.2.clone()),
-            body_bytes: a.and_then(|a| a.3),
-            body_sha256: a.and_then(|a| a.4.clone()),
-            final_url: a.and_then(|a| a.5.clone()),
+    for batch in snapshots.chunks(AGENTS_PER_BATCH) {
+        let Some((first, last)) = id_range(batch.iter().map(|s| s.0)) else {
+            continue;
         };
-        std::fs::write(
-            dir.join(format!("{agent_id}.json")),
-            serde_json::to_vec_pretty(&file)?,
+
+        let checks: Vec<CheckRow> = sqlx::query_as(
+            "SELECT agent_id, rung, name, status, evidence, checked_at \
+                   FROM check_results \
+                  WHERE run_id = $1 AND chain = $2 AND agent_id BETWEEN $3 AND $4 \
+                  ORDER BY agent_id, rung",
         )
-        .with_context(|| format!("writing agent {agent_id}"))?;
+        .bind(run_id)
+        .bind(&chain)
+        .bind(first)
+        .bind(last)
+        .fetch_all(&db.pool)
+        .await
+        .with_context(|| format!("loading check results for agents {first} to {last}"))?;
+
+        let archives: Vec<ArchiveRow> = sqlx::query_as(
+            "SELECT agent_id, http_status, content_type, body_bytes, body_sha256, final_url \
+                   FROM http_archive \
+                  WHERE run_id = $1 AND chain = $2 AND agent_id BETWEEN $3 AND $4",
+        )
+        .bind(run_id)
+        .bind(&chain)
+        .bind(first)
+        .bind(last)
+        .fetch_all(&db.pool)
+        .await
+        .with_context(|| format!("loading archive summaries for agents {first} to {last}"))?;
+
+        let mut checks_by_agent: std::collections::HashMap<i64, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+        for (agent_id, rung, name, status, evidence, checked_at) in checks {
+            checks_by_agent
+                .entry(agent_id)
+                .or_default()
+                .push(serde_json::json!({
+                    "rung": rung,
+                    "name": name,
+                    "status": status,
+                    "evidence": evidence,
+                    "checked_at": checked_at.to_rfc3339(),
+                }));
+        }
+        let archive_by_agent: std::collections::HashMap<i64, _> =
+            archives.into_iter().map(|a| (a.0, a)).collect();
+
+        for (agent_id, token_id, owner, agent_uri, block_number, minter, reg_tx, reg_block) in
+            batch.iter().cloned()
+        {
+            let a = archive_by_agent.get(&agent_id);
+            let file = AgentFile {
+                run_id: run_id.to_string(),
+                chain: chain.clone(),
+                agent_id,
+                token_id,
+                owner,
+                agent_uri,
+                block_number,
+                minter,
+                registration_tx_hash: reg_tx,
+                registration_block: reg_block,
+                checks: serde_json::Value::Array(
+                    checks_by_agent.remove(&agent_id).unwrap_or_default(),
+                ),
+                checker_commit: run.5.clone(),
+                spec_commit: run.6.clone(),
+                http_status: a.and_then(|a| a.1),
+                content_type: a.and_then(|a| a.2.clone()),
+                body_bytes: a.and_then(|a| a.3),
+                body_sha256: a.and_then(|a| a.4.clone()),
+                final_url: a.and_then(|a| a.5.clone()),
+            };
+            std::fs::write(
+                dir.join(format!("{agent_id}.json")),
+                serde_json::to_vec_pretty(&file)?,
+            )
+            .with_context(|| format!("writing agent {agent_id}"))?;
+        }
     }
 
     let manifest = RebuiltManifest {
@@ -298,4 +332,37 @@ async fn main() -> Result<()> {
          (unreadable/unwritable are null, not zero)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ids with gaps, as in a real run where some agents could not be read.
+    #[test]
+    fn batches_cover_every_agent_exactly_once() {
+        let ids: Vec<i64> = (0..12_345).filter(|id| id % 97 != 0).collect();
+        let ranges: Vec<(i64, i64)> = ids
+            .chunks(AGENTS_PER_BATCH)
+            .filter_map(|b| id_range(b.iter().copied()))
+            .collect();
+        assert_eq!(ranges.len(), 3);
+        for id in &ids {
+            let hits = ranges
+                .iter()
+                .filter(|(lo, hi)| lo <= id && id <= hi)
+                .count();
+            assert_eq!(hits, 1, "agent {id} is in {hits} batches");
+        }
+    }
+
+    #[test]
+    fn an_empty_batch_has_no_range() {
+        assert_eq!(id_range(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_single_agent_is_its_own_range() {
+        assert_eq!(id_range([7].into_iter()), Some((7, 7)));
+    }
 }
