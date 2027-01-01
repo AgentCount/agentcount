@@ -165,9 +165,12 @@ fi
 # mainnet needed 12.2 hours and got half the day, while billions behind it
 # needs under one. So a chain is also weighed by how many agents its last
 # finished run held, and gets whichever is larger: the even share or the
-# share by size. Never less than the even share of what is left, so a small
-# chain is not squeezed to minutes. If any waiting chain has no finished run,
-# its size is unknown and the split stays even.
+# share by size. Size is a poor guide to duration for small chains (Arbitrum,
+# 1,499 agents, once took 16 hours), so time is first set aside for every
+# chain still waiting: the even share, at most CHAIN_RESERVE_SECS. With six or
+# more chains that reserve IS the even share and nothing changes. If any
+# waiting chain has no finished run, its size is unknown and the split stays
+# even.
 JOB_START=$(date +%s)
 # Slightly under the Cloud Run task timeout: the last chain's publish, the
 # index upload and the heartbeat all happen after the final sweep returns, and
@@ -175,6 +178,7 @@ JOB_START=$(date +%s)
 JOB_BUDGET_SECS="${SWEEP_JOB_BUDGET_SECS:-84600}"   # 23h30m of a 24h cap
 chains_total=$(echo "$CHAINS" | wc -w | tr -d ' ')
 chains_done=0
+CHAIN_RESERVE_SECS=14400   # 4h
 
 # An explicit SWEEP_RESUME belongs to the caller, and the loop below unsets
 # the variable on every iteration — so it is captured here, once, before that
@@ -208,6 +212,9 @@ share_for() {
         total=$(( total + n ))
     done
     local sized=$(( remaining * mine / total ))
+    local reserve=$(( even < CHAIN_RESERVE_SECS ? even : CHAIN_RESERVE_SECS ))
+    local most=$(( remaining - reserve * ($# - 1) ))
+    sized=$(( sized < most ? sized : most ))
     echo $(( sized > even ? sized : even ))
 }
 

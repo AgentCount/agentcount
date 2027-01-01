@@ -52,6 +52,16 @@ class Share(unittest.TestCase):
         # The stand-in finishes at once, so the last chain gets all that is left.
         self.assertAlmostEqual(got["billions"], BUDGET, delta=5)
 
+    def test_a_giant_leaves_the_reserve_for_the_chain_behind(self):
+        got = budgets(["mainnet", "billions"], "mainnet=1000000 billions=100")
+        self.assertAlmostEqual(got["mainnet"], BUDGET - 14400, delta=5)
+
+    def test_the_seven_chain_job_is_unchanged(self):
+        chains = ["op", "polygon", "arbitrum", "gnosis", "celo", "xlayer", "megaeth"]
+        sizes = " ".join(f"{c}={100000 if c == 'op' else 100}" for c in chains)
+        got = budgets(chains, sizes)
+        self.assertAlmostEqual(got["op"], BUDGET // 7, delta=5)
+
     def test_a_small_chain_keeps_the_even_share(self):
         got = budgets(["celo", "op", "gnosis"], "celo=10 op=1000 gnosis=1000")
         self.assertAlmostEqual(got["celo"], BUDGET // 3, delta=5)
