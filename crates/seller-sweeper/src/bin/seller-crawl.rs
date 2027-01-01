@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use seller_sweeper::fetcher::{CATALOG_PAGE_DELAY, CatalogFetcher, Outcome};
+use seller_sweeper::paging::page_budget;
 use seller_sweeper::store::Db;
 use sellers::catalog::{self, Listing};
 use sellers::sources::bazaar;
@@ -43,12 +44,6 @@ use uuid::Uuid;
 /// instead of assuming.
 const BAZAAR_PAGE: u64 = 100;
 
-/// A hard stop on pagination, so a catalog that reports an ever-growing
-/// total (or a bug here) cannot become an unbounded crawl of somebody's
-/// server. 15,155 resources at 100 a page was 152 pages when this was
-/// written; 500 leaves room to grow and still ends.
-const MAX_PAGES: u64 = 500;
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -58,11 +53,11 @@ async fn main() -> Result<()> {
         .init();
 
     let dry_run = std::env::args().any(|a| a == "--dry-run");
-    let max_pages: u64 = std::env::var("SELLER_MAX_PAGES")
+    // For development. It can only lower the limit, never raise it.
+    let operator_limit: u64 = std::env::var("SELLER_MAX_PAGES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_PAGES)
-        .min(MAX_PAGES);
+        .unwrap_or(u64::MAX);
 
     // Sweep 1 is Base/USDC (§10.5), and one catalog: the Bazaar. The list is
     // part of the method and travels with the run.
@@ -110,6 +105,7 @@ async fn main() -> Result<()> {
     let mut catalog_complete = true;
     let mut reported_total: Option<u64> = None;
     let mut offset = 0u64;
+    let mut max_pages = page_budget(None, BAZAAR_PAGE).min(operator_limit);
 
     loop {
         if pages_read >= max_pages {
@@ -167,6 +163,14 @@ async fn main() -> Result<()> {
         let listings_this_page = page_listings.len();
         listings.extend(page_listings);
         if let Some(t) = page_total {
+            // Only the first total sets the limit. One that keeps growing must
+            // not be able to keep this crawl alive.
+            if reported_total.is_none() {
+                max_pages = page_budget(Some(t), BAZAAR_PAGE).min(operator_limit);
+                tracing::info!(
+                    "the bazaar reports {t} resources; reading at most {max_pages} pages"
+                );
+            }
             reported_total = Some(t);
         }
         pages_read += 1;

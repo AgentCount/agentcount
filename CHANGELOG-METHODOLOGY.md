@@ -20,6 +20,26 @@ Format per entry:
 
 ---
 
+## 2027-01-01 — The seller crawl reads the whole catalog again
+
+**What changed.** The crawl stopped after 500 pages, whatever the size of the
+catalog. The limit now follows the total the catalog reports on the first
+page, plus 50 pages of room, and never more than 3,000 pages. What counts as a
+seller has not changed, and neither has any check.
+
+**Why.** The limit was written when the Bazaar listed about 15,000 resources.
+It reported 94,034 on 2026-10-29 and 60,075 on 2026-12-31, and 500 pages hold
+50,000. A crawl that hits the limit is marked `failed`, correctly, because part
+of a catalog is not the population.
+
+**Measured effect.** No published figure changes. Seven weekly runs between
+2026-10-29 and 2026-12-31 are marked `failed` and have no figures: 10-29,
+11-05, 11-26, 12-03, 12-17, 12-24 and 12-31. The logs confirm the
+limit as the cause for five of them. For 11-05 and 11-26 the logs are no longer
+kept, so the cause is likely but not confirmed. Those weeks stay missing. They are our gap, not a change in the market.
+
+---
+
 ## 2026-08-28 — The probe escalates a 405 to the method the origin names
 
 **This entry changes no published number** — the Seller Census's first sweep
