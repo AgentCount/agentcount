@@ -19,6 +19,7 @@
 //!   write the population and rung 1.
 
 pub mod fetcher;
+pub mod paging;
 pub mod store;
 
 /// The product token this census identifies itself with when it talks to a
