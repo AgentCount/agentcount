@@ -1037,7 +1037,7 @@ async fn sweep() -> Result<()> {
     // destroys the runs it cannot measure and reports them as too slow.
     sweep_target.store(planned as i64, Ordering::Relaxed);
 
-    // Agents every IPFS gateway turned away, kept for the end of the run. Not
+    // Agents an IPFS gateway still owes an answer, kept for the end of the run. Not
     // written until then, so a run that is stopped and resumed reads them again.
     let set_aside = std::sync::Mutex::new(Vec::new());
     let ask_again = stream::once(async {
@@ -1046,7 +1046,7 @@ async fn sweep() -> Result<()> {
         let budget = postponed::budget(window, run_started.elapsed());
         if !agents.is_empty() {
             tracing::info!(
-                "{} agents were turned away by every IPFS gateway; asking again for up to {} min",
+                "an IPFS gateway still owes {} agents an answer; asking again for up to {} min",
                 agents.len(),
                 budget.as_secs() / 60
             );
@@ -1057,9 +1057,10 @@ async fn sweep() -> Result<()> {
         postponed::ask_again(
             agents,
             tokio::time::Instant::now() + budget,
-            postponed::PAUSE,
-            || prober.gateway_free_at().map(Into::into),
-            async |s: &chain::AgentSnapshot| prober.fetch(&s.agent_uri).await,
+            |last| prober.owing_gateway_free_at(last).map(Into::into),
+            async |s: &chain::AgentSnapshot, last: &probe::FetchOutcome| {
+                prober.fetch_again(&s.agent_uri, last).await
+            },
         )
     })
     .flatten()
@@ -1086,7 +1087,7 @@ async fn sweep() -> Result<()> {
         .buffer_unordered(fetch_concurrency())
         .filter_map(|(id, result)| {
             let keep = match result {
-                Ok((s, outcome)) if outcome.no_gateway_answered() => {
+                Ok((s, outcome)) if outcome.a_gateway_owes_an_answer() => {
                     let mut agents = set_aside.lock().expect("mutex poisoned");
                     agents.push((id, s, outcome));
                     None

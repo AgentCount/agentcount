@@ -185,6 +185,11 @@ pub struct GatewayAttempt {
     pub http_status: Option<u16>,
     /// Plain text, same non-verdict convention as `FetchOutcome.error`.
     pub error: Option<String>,
+    /// This gateway would not take the question: it answered 429 or 503 itself,
+    /// or was still waiting after doing so. Not part of the evidence, which
+    /// already shows the status or the reason.
+    #[serde(skip)]
+    pub turned_away: bool,
 }
 
 impl FetchOutcome {
@@ -208,15 +213,10 @@ impl FetchOutcome {
         }
     }
 
-    /// Every IPFS gateway turned us away, now or earlier, so none has said
-    /// anything about the document. Asking later may still get an answer.
-    /// A 404 or a timeout is not this: that gateway was asked and had its turn.
-    pub fn no_gateway_answered(&self) -> bool {
-        !self.gateway_attempts.is_empty()
-            && self.gateway_attempts.iter().all(|a| {
-                matches!(a.http_status, Some(429 | 503))
-                    || a.error.as_deref() == Some(GATEWAY_ASKED_TO_WAIT)
-            })
+    /// No IPFS gateway served the document, and at least one turned us away
+    /// rather than answer, so asking that one later may still get it.
+    pub fn a_gateway_owes_an_answer(&self) -> bool {
+        self.error.is_some() && self.gateway_attempts.iter().any(|a| a.turned_away)
     }
 
     /// Reduce this outcome's raw [`scheme`](FetchOutcome::scheme) label to the
@@ -286,6 +286,9 @@ const GATEWAY_ASKED_TO_WAIT: &str = "gateway_asked_to_wait";
 /// The longest we leave an IPFS gateway alone, whatever it asks for, so one
 /// wrong header cannot remove a gateway for the rest of a sweep.
 const MAX_GATEWAY_WAIT: Duration = Duration::from_secs(3600);
+
+/// The shortest, also used when it turns us away without naming a time.
+const MIN_GATEWAY_WAIT: Duration = Duration::from_secs(60);
 
 /// One host's share of our politeness: how many of our requests it may be
 /// answering at once, and when the next one may start.
@@ -513,16 +516,29 @@ impl Prober {
             .is_some_and(|until| *until > Instant::now())
     }
 
-    /// When an IPFS gateway may next be asked; `None` if one may be asked now.
-    pub fn gateway_free_at(&self) -> Option<Instant> {
+    /// When a gateway that owes this outcome an answer may next be asked; `None`
+    /// if one may be asked now.
+    pub fn owing_gateway_free_at(&self, outcome: &FetchOutcome) -> Option<Instant> {
         let now = Instant::now();
         let map = self.gateways_waiting.lock().expect("mutex poisoned");
         let mut earliest: Option<Instant> = None;
-        for gateway in &self.ipfs_gateways {
-            let until = *map.get(gateway).filter(|until| **until > now)?;
+        for a in outcome.gateway_attempts.iter().filter(|a| a.turned_away) {
+            let until = *map.get(&a.gateway).filter(|until| **until > now)?;
             earliest = Some(earliest.map_or(until, |e| e.min(until)));
         }
         earliest
+    }
+
+    /// Ask again for an `ipfs://` document, but only at the gateways that turned
+    /// us away last time. The others have answered, and keep their record.
+    pub async fn fetch_again(&self, uri: &str, last: &FetchOutcome) -> FetchOutcome {
+        match resolve::ipfs_cid_and_path(uri) {
+            Some(path) => {
+                self.fetch_ipfs_chain(&path, true, &last.gateway_attempts)
+                    .await
+            }
+            None => self.fetch(uri).await,
+        }
     }
 
     /// Fetch one agent's declared URI. Infallible by design: every failure
@@ -535,7 +551,7 @@ impl Prober {
     /// [`Self::fetch_ipfs_chain`].
     pub async fn fetch(&self, uri: &str) -> FetchOutcome {
         if let Some(cid_and_path) = resolve::ipfs_cid_and_path(uri) {
-            return self.fetch_ipfs_chain(&cid_and_path, true).await;
+            return self.fetch_ipfs_chain(&cid_and_path, true, &[]).await;
         }
         match resolve::resolve(uri) {
             Target::Empty => FetchOutcome::base(""),
@@ -580,6 +596,7 @@ impl Prober {
         &self,
         cid_and_path: &str,
         validate_hops: bool,
+        earlier: &[GatewayAttempt],
     ) -> FetchOutcome {
         let start = Instant::now();
         let mut attempts: Vec<GatewayAttempt> = Vec::new();
@@ -594,6 +611,7 @@ impl Prober {
                         gateway: gateway.clone(),
                         http_status: None,
                         error: Some(format!("bad_gateway_url: {e}")),
+                        turned_away: false,
                     });
                     continue;
                 }
@@ -602,6 +620,13 @@ impl Prober {
                 first_request_url = Some(url.to_string());
             }
 
+            let answered = |a: &&GatewayAttempt| a.gateway == *gateway && !a.turned_away;
+            if let Some(a) = earlier.iter().find(answered) {
+                attempts.push(a.clone());
+                continue;
+            }
+
+            let origin = url.origin();
             let attempt = self
                 .fetch_http(url, Some(gateway.clone()), validate_hops)
                 .await;
@@ -610,6 +635,14 @@ impl Prober {
                 gateway: gateway.clone(),
                 http_status: attempt.http_status,
                 error: attempt.error.clone(),
+                // After a redirect, a refusal is the other host's answer.
+                turned_away: attempt.error.as_deref() == Some(GATEWAY_ASKED_TO_WAIT)
+                    || (matches!(attempt.http_status, Some(429 | 503))
+                        && attempt
+                            .final_url
+                            .as_deref()
+                            .and_then(|u| url::Url::parse(u).ok())
+                            .is_some_and(|u| u.origin() == origin)),
             });
             if succeeded {
                 let mut out = attempt;
@@ -877,18 +910,20 @@ impl Prober {
         // Honour the backoff before returning, so it is in force for every
         // request still queued behind this one on the same host — including
         // the ones already waiting on the semaphore above.
-        if let Ok(resp) = &result
-            && let Some(secs) = resp.retry_after_secs
-        {
-            if let Some(g) = gateway {
-                let wait = Duration::from_secs(u64::from(secs)).min(MAX_GATEWAY_WAIT);
-                let until = Instant::now() + wait;
+        if let Ok(resp) = &result {
+            if let Some(g) = gateway
+                && matches!(resp.status, 429 | 503)
+            {
+                let asked = Duration::from_secs(u64::from(resp.retry_after_secs.unwrap_or(0)));
+                let until = Instant::now() + asked.clamp(MIN_GATEWAY_WAIT, MAX_GATEWAY_WAIT);
                 let mut map = self.gateways_waiting.lock().expect("mutex poisoned");
                 // Two answers can be on their way at once. Keep the longer wait.
                 let longest = map.entry(g.to_string()).or_insert(until);
                 *longest = until.max(*longest);
             }
-            lane.back_off(Duration::from_secs(u64::from(secs)).min(MAX_HONOURED_RETRY_AFTER));
+            if let Some(secs) = resp.retry_after_secs {
+                lane.back_off(Duration::from_secs(u64::from(secs)).min(MAX_HONOURED_RETRY_AFTER));
+            }
         }
         result
     }
@@ -1552,7 +1587,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(2),
         );
-        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
 
         assert_eq!(out.http_status, Some(200));
         assert!(
@@ -1591,7 +1626,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(2),
         );
-        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
 
         // We cannot tell an unpinned CID from a network problem on our end —
         // this must never surface as a bare non-2xx status left to be
@@ -1629,7 +1664,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(2),
         );
-        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
 
         assert_eq!(out.http_status, Some(200));
         assert_eq!(out.gateway_attempts.len(), 1);
@@ -1677,7 +1712,7 @@ mod tests {
         let prober = gateway_prober(&[&busy, &works]);
 
         let all = futures::future::join_all(
-            (0..12).map(|_| prober.fetch_ipfs_chain("bafyfakecid", false)),
+            (0..12).map(|_| prober.fetch_ipfs_chain("bafyfakecid", false, &[])),
         );
         let out = tokio::time::timeout(Duration::from_secs(10), all)
             .await
@@ -1689,7 +1724,7 @@ mod tests {
             asked <= PER_HOST_CAP,
             "asked {asked} times after being told to wait"
         );
-        let later = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let later = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
         assert_eq!(later.gateway_attempts[0].http_status, None);
         assert_eq!(
             later.gateway_attempts[0].error.as_deref(),
@@ -1702,31 +1737,76 @@ mod tests {
     async fn every_gateway_asking_us_to_wait_is_our_error() {
         let busy = waiting_gateway("900").await;
         let prober = gateway_prober(&[&busy]);
-        prober.fetch_ipfs_chain("bafyfakecid", false).await;
-        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
         assert_eq!(out.error.as_deref(), Some("ipfs_all_gateways_failed"));
         assert!(out.http_status.is_none());
         assert!(out.retry_after_secs.is_none());
     }
 
     /// A gateway may redirect to a host the document's publisher controls.
+    /// As if every wait were over: the gateways' and the hosts' own.
+    fn free_everything(prober: &Prober) {
+        prober.gateways_waiting.lock().unwrap().clear();
+        prober.per_host.lock().unwrap().clear();
+    }
+
+    /// Mainnet on 2026-12-18: ipfs.io's robots.txt could not be read, so it was
+    /// never asked, and the gateway that works turned 772 agents away.
     #[tokio::test]
-    async fn only_being_turned_away_by_every_gateway_counts_as_no_answer() {
-        let busy = waiting_gateway("900").await;
-        let lacks_it = mock_gateway(404, None).await;
-        let one = gateway_prober(&[&busy]);
-        assert!(one.gateway_free_at().is_none());
+    async fn one_gateway_failing_does_not_settle_it_while_another_turned_us_away() {
+        let broken = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&broken)
+            .await;
+        let busy = waiting_gateway("3000").await;
+        let prober = gateway_prober(&[&broken, &busy]);
         for _ in 0..2 {
             // Turned away, then not asked.
-            let out = one.fetch_ipfs_chain("bafyfakecid", false).await;
-            assert!(out.no_gateway_answered(), "{:?}", out.gateway_attempts);
+            let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
+            let first = out.gateway_attempts[0].error.as_deref().unwrap();
+            assert!(first.starts_with("robots_unavailable"), "{first}");
+            assert!(out.a_gateway_owes_an_answer());
+            assert!(prober.owing_gateway_free_at(&out).is_some());
         }
-        assert!(one.gateway_free_at().is_some());
+    }
 
-        let two = gateway_prober(&[&busy, &lacks_it]);
-        let out = two.fetch_ipfs_chain("bafyfakecid", false).await;
-        assert!(!out.no_gateway_answered(), "a 404 is an answer");
-        assert!(two.gateway_free_at().is_none(), "the other may be asked");
+    /// The gateway that lacks the document is free long before the one that may
+    /// have it. It must not be asked again, nor settle the matter.
+    #[tokio::test]
+    async fn asking_again_asks_only_the_gateway_that_owes_an_answer() {
+        let lacks_it = mock_gateway(404, None).await;
+        let busy = waiting_gateway("900").await;
+        let prober = gateway_prober(&[&lacks_it, &busy]);
+        let first = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
+        assert!(first.a_gateway_owes_an_answer());
+        assert!(prober.owing_gateway_free_at(&first).is_some());
+
+        free_everything(&prober);
+        assert!(prober.owing_gateway_free_at(&first).is_none());
+        busy.reset().await;
+        allow_robots(&busy).await;
+        Mock::given(path("/ipfs/bafyfakecid"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("the card"))
+            .mount(&busy)
+            .await;
+        let again = &first.gateway_attempts;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, again).await;
+        assert_eq!(out.http_status, Some(200));
+        assert!(!out.a_gateway_owes_an_answer());
+        assert_eq!(documents_asked_for(&lacks_it).await, 1);
+        let seen: Vec<_> = out.gateway_attempts.iter().map(|a| a.http_status).collect();
+        assert_eq!(seen, [Some(404), Some(200)], "both stay on the record");
+    }
+
+    #[tokio::test]
+    async fn being_turned_away_without_a_time_still_means_a_pause() {
+        let busy = mock_gateway(503, None).await;
+        let prober = gateway_prober(&[&busy]);
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
+        assert!(out.a_gateway_owes_an_answer());
+        assert!(prober.owing_gateway_free_at(&out).is_some());
     }
 
     #[tokio::test]
@@ -1741,27 +1821,28 @@ mod tests {
             .mount(&gateway)
             .await;
         let prober = gateway_prober(&[&gateway]);
-        let out = prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        let out = prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
         assert_eq!(out.gateway_attempts[0].http_status, Some(429));
         assert!(!prober.gateway_asked_to_wait(&prober.ipfs_gateways[0]));
+        assert!(!out.a_gateway_owes_an_answer(), "the gateway did its part");
     }
 
     #[tokio::test]
     async fn no_gateway_is_left_alone_for_more_than_an_hour() {
         let busy = waiting_gateway("4294967295").await;
         let prober = gateway_prober(&[&busy]);
-        prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
         let until = prober.gateways_waiting.lock().unwrap()[&prober.ipfs_gateways[0]];
         assert!(until <= Instant::now() + Duration::from_secs(3600));
     }
 
     #[tokio::test]
     async fn a_gateway_is_asked_again_when_its_wait_is_over() {
-        let busy = waiting_gateway("1").await;
+        let busy = waiting_gateway("900").await;
         let prober = gateway_prober(&[&busy]);
-        prober.fetch_ipfs_chain("bafyfakecid", false).await;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        prober.fetch_ipfs_chain("bafyfakecid", false).await;
+        prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
+        free_everything(&prober);
+        prober.fetch_ipfs_chain("bafyfakecid", false, &[]).await;
         assert_eq!(documents_asked_for(&busy).await, 2);
     }
 }

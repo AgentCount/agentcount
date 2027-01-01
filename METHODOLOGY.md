@@ -196,12 +196,13 @@ successful HTTP response within the timeout?
   the others' budget or bypass the cap.
   **Since 2027-01-01** there are two gateways, `https://ipfs.io/ipfs/` and
   `https://gateway.pinata.cloud/ipfs/`, because `cloudflare-ipfs.com` no longer
-  exists. A gateway that answers 429 or 503 with a `Retry-After` is not asked
-  again until that time has passed, or one hour at most; the next gateway is asked instead. The
+  exists. A gateway that answers 429 or 503 is not asked again until the time it
+  named in `Retry-After` has passed, for at least a minute and at most an hour;
+  the next gateway is asked instead. The
   skipped one is recorded in `gateway_attempts` as `gateway_asked_to_wait`, with
-  no status, because it was not asked. Agents that every gateway turned away are
-  set aside and asked about again when the rest of the run is done, for at most 90
-  minutes. If no gateway could serve the document by then, the result is `error`,
+  no status, because it was not asked. If no gateway served the document but one
+  turned us away, the agent is set aside. When the rest of the run is done, the
+  gateways that turned us away are asked again, for at most 90 minutes. If no gateway could serve the document by then, the result is `error`,
   as before.
 - **Evidence:** `uri` (from `tokenURI()`), `final_url` actually fetched,
   `http_status`, `elapsed_ms`, `fetched_at`, and, where applicable,

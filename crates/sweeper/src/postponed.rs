@@ -1,4 +1,4 @@
-//! Agents no IPFS gateway would answer for, asked about again at the end.
+//! Agents an IPFS gateway still owes an answer, asked about again at the end.
 //!
 //! On 2026-12-18 `gateway.pinata.cloud` served 643 of mainnet's `ipfs://`
 //! documents and turned 772 away. Leaving a gateway alone while it asks us to
@@ -20,9 +20,6 @@ pub const BUDGET: Duration = Duration::from_secs(90 * 60);
 /// Kept free at the end of the window, for closing the run.
 const MARGIN: Duration = Duration::from_secs(10 * 60);
 
-/// The shortest pause after being turned away, whatever the gateway said.
-pub const PAUSE: Duration = Duration::from_secs(60);
-
 pub type Agent<S> = (u64, S, FetchOutcome);
 
 /// How long there is for this, given the run's window and the time it has used.
@@ -30,37 +27,48 @@ pub fn budget(window: Duration, used: Duration) -> Duration {
     BUDGET.min(window.saturating_sub(used).saturating_sub(MARGIN))
 }
 
-/// Ask about each agent again until a gateway answers or `until` comes. Every
-/// agent comes out exactly once; one that ran out of time keeps the last thing
-/// we saw. `free_at` is when a gateway may next be asked, `None` for now.
+/// Ask about each agent again until no gateway owes it an answer or `until`
+/// comes. Every agent comes out exactly once; one that ran out of time keeps the
+/// last thing we saw.
+///
+/// `free_at` is when a gateway that owes this agent an answer may next be asked,
+/// `None` for now. It is asked per agent: one gateway being free is no use to an
+/// agent it has already answered. `fetch` must leave a gateway that turned it
+/// away unfree for a while (`probe` does, for a minute at least), or this spins.
 pub fn ask_again<S>(
     agents: Vec<Agent<S>>,
     until: Instant,
-    pause: Duration,
-    free_at: impl Fn() -> Option<Instant>,
-    fetch: impl AsyncFn(&S) -> FetchOutcome,
+    free_at: impl Fn(&FetchOutcome) -> Option<Instant>,
+    fetch: impl AsyncFn(&S, &FetchOutcome) -> FetchOutcome,
 ) -> impl Stream<Item = Agent<S>> {
-    let start = (VecDeque::from(agents), Instant::now(), free_at, fetch);
-    stream::unfold(
-        start,
-        move |(mut queue, mut next, free_at, fetch)| async move {
-            loop {
-                let (id, agent, last) = queue.pop_front()?;
-                let at = free_at().map_or(next, |free| free.max(next));
-                tokio::time::sleep_until(at.min(until)).await;
-                if Instant::now() >= until {
-                    return Some(((id, agent, last), (queue, next, free_at, fetch)));
-                }
-                let outcome = fetch(&agent).await;
-                if outcome.no_gateway_answered() {
-                    next = Instant::now() + pause;
-                    queue.push_back((id, agent, outcome));
-                    continue;
-                }
-                return Some(((id, agent, outcome), (queue, next, free_at, fetch)));
+    let start = (VecDeque::from(agents), free_at, fetch);
+    stream::unfold(start, move |(mut queue, free_at, fetch)| async move {
+        loop {
+            if Instant::now() >= until {
+                return queue.pop_front().map(|a| (a, (queue, free_at, fetch)));
             }
-        },
-    )
+            let mut soonest = until;
+            let ready = queue.iter().position(|(_, _, last)| {
+                let at = free_at(last);
+                soonest = soonest.min(at.unwrap_or(soonest));
+                at.is_none()
+            });
+            let Some(ready) = ready else {
+                if queue.is_empty() {
+                    return None;
+                }
+                tokio::time::sleep_until(soonest).await;
+                continue;
+            };
+            let (id, agent, last) = queue.remove(ready).expect("just found");
+            let outcome = fetch(&agent, &last).await;
+            if outcome.a_gateway_owes_an_answer() {
+                queue.push_back((id, agent, outcome));
+                continue;
+            }
+            return Some(((id, agent, outcome), (queue, free_at, fetch)));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -89,6 +97,7 @@ mod tests {
                 gateway: "https://gw/ipfs/".into(),
                 http_status: Some(status),
                 error: None,
+                turned_away: status == 429,
             }],
         }
     }
@@ -101,17 +110,23 @@ mod tests {
         Instant::now() + Duration::from_millis(ms)
     }
 
-    const SHORT: Duration = Duration::from_millis(50);
+    fn wait_for(free: Instant) -> Option<Instant> {
+        (Instant::now() < free).then_some(free)
+    }
 
     #[tokio::test]
     async fn everyone_is_asked_once_the_gateway_is_free() {
         let free = soon(150);
-        let gateway = || (Instant::now() < free).then_some(free);
         let early = Cell::new(0);
-        let out: Vec<_> = ask_again(agents(20), soon(10_000), SHORT, gateway, async |_| {
-            early.set(early.get() + u32::from(Instant::now() < free));
-            outcome(200)
-        })
+        let out: Vec<_> = ask_again(
+            agents(20),
+            soon(10_000),
+            |_| wait_for(free),
+            async |_, _| {
+                early.set(early.get() + u32::from(Instant::now() < free));
+                outcome(200)
+            },
+        )
         .collect()
         .await;
         assert_eq!(early.get(), 0, "asked before the wait was over");
@@ -124,13 +139,14 @@ mod tests {
     #[tokio::test]
     async fn a_gateway_that_never_answers_ends_on_time_and_is_not_hammered() {
         let asked = Cell::new(0);
+        let free = Cell::new(Instant::now());
         let out: Vec<_> = ask_again(
             agents(20),
             soon(300),
-            SHORT,
-            || None,
-            async |_| {
+            |_| wait_for(free.get()),
+            async |_, _| {
                 asked.set(asked.get() + 1);
+                free.set(soon(50));
                 outcome(429)
             },
         )
@@ -141,22 +157,20 @@ mod tests {
         assert!(asked.get() <= 7, "asked {} times in 300 ms", asked.get());
     }
 
+    /// One agent's gateway staying busy must not hold up an agent whose own is
+    /// free, even when the busy one is first in line.
     #[tokio::test]
-    async fn a_document_a_gateway_does_not_have_is_an_answer() {
-        let asked = Cell::new(0);
-        let out: Vec<_> = ask_again(
-            agents(3),
-            soon(10_000),
-            SHORT,
-            || None,
-            async |_| {
-                asked.set(asked.get() + 1);
-                outcome(404)
-            },
-        )
-        .collect()
-        .await;
-        assert_eq!((out.len(), asked.get()), (3, 3));
+    async fn agents_wait_only_for_the_gateway_that_owes_them() {
+        let mut two = agents(2);
+        two[0].2.gateway_attempts[0].gateway = "busy".into();
+        let (end, started) = (soon(300), Instant::now());
+        let busy =
+            |o: &FetchOutcome| (o.gateway_attempts[0].gateway == "busy").then_some(soon(3_600_000));
+        let out: Vec<_> = ask_again(two, end, busy, async |_, _| outcome(200))
+            .map(|a| (a.0, a.2.http_status, started.elapsed().as_millis() < 200))
+            .collect()
+            .await;
+        assert_eq!(out, [(1, Some(200), true), (0, None, false)]);
     }
 
     #[test]

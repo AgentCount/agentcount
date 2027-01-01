@@ -27,12 +27,13 @@ another. When a gateway answered with a `Retry-After`, we waited up to 120
 seconds and asked it again, and every other agent needing that gateway waited in
 line. Now:
 
-- We do not ask that gateway until the time it named has passed, or one hour at
-  most. Meanwhile the next gateway is asked. The evidence says
+- A gateway that answers 429 or 503 is not asked until the time it named has
+  passed, for at least a minute and at most an hour. Meanwhile the next gateway is asked. The evidence says
   `gateway_asked_to_wait` for a gateway that was skipped.
-- Agents that every gateway turned away are set aside and asked about again when
-  the rest of the run is done, for at most 90 minutes, or less if the run's time is
-  nearly up. The result recorded is the last one.
+- If no gateway served the document but at least one turned us away, the agent is
+  set aside. When the rest of the run is done, the gateways that turned us away are
+  asked again, for at most 90 minutes, or less if the run's time is nearly up. The
+  last result is recorded, and `checked_at` is when it was recorded.
 - `cloudflare-ipfs.com`, which no longer exists, is removed from the list.
 
 The rule for a result has not changed: a 2xx from any gateway counts, and if none
@@ -48,7 +49,7 @@ behaviour was also less polite: it asked again after 120 seconds when told 900.
 agents that pass in either direction. In the Ethereum run of 2026-12-18, 1,419 of
 57,191 agents use `ipfs://`: 643 passed, 775 were `error` and 1 was `fail`. All 643
 were served by `gateway.pinata.cloud`, which answered 429 for another 772. Those
-772 are our gap, not missing documents. How many pass has depended on when we
+772 are our gap, not missing documents, and are what the second round is for. How many pass has depended on when we
 asked, so a change in that number between runs says little about the agents. Runs
 that began before this change and are resumed after it contain results from both;
 each row's `gateway_attempts` shows which gateways were asked.
